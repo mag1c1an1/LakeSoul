@@ -221,6 +221,16 @@ impl InsertOnly {
 
 /// A rejected conditional commit must not leave the statement's data files.
 pub(crate) async fn remove_files(context: &TaskContext, files: &[String]) -> Result<()> {
+    // Stands for the object store refusing the deletes: the files stay for
+    // GC, as after a real cleanup failure.
+    if !files.is_empty()
+        && let Err(error) =
+            lakesoul_common::injection_point::run("remove-files", None).await
+    {
+        return Err(DataFusionError::Execution(format!(
+            "Failed to remove rejected INSERT files: {error}"
+        )));
+    }
     let mut errors = Vec::new();
     for file in files {
         let result = async {

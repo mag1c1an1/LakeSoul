@@ -44,7 +44,9 @@ pub enum LakeSoulMetaDataError {
     #[error(
         "INSERT commit outcome is unknown; retain its files and inspect metadata before retrying: {0}"
     )]
-    InsertCommitOutcomeUnknown(#[source] tokio_postgres::Error),
+    /// The source is the driver's error for the `COMMIT` round trip, or the
+    /// failure the `metadata-commit-after` injection point stands in for it.
+    InsertCommitOutcomeUnknown(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("IO error: {0}")]
     IoError(#[from] io::Error),
     #[error("serde_json error: {0}")]

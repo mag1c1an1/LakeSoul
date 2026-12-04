@@ -10,7 +10,7 @@ use std::time::Duration;
 use lakesoul_metadata_proto::entity::TableInfo;
 use tokio_postgres::NoTls;
 
-use crate::metadata_client::{commit_error, lock_table_identity};
+use crate::metadata_client::{after_commit, before_commit, commit_error, lock_table_identity};
 use crate::pooled_client::PgConnection;
 use crate::{MetadataChangeSet, PooledClient, Result};
 
@@ -117,11 +117,14 @@ impl MetadataTransaction {
         let connection = self.connection.as_ref().expect("started above");
         let ids = crate::MetaDataClient::apply_metadata_changes(&***connection, changes)
             .await?;
+        // An injected failure drops `self`, whose destructor rolls back.
+        before_commit().await?;
         connection
             .batch_execute("COMMIT")
             .await
             .map_err(commit_error)?;
         self.connection.take();
+        after_commit().await?;
         Ok(ids)
     }
 

@@ -1,5 +1,6 @@
 pub mod ffi;
 pub mod index;
+pub mod injection_point;
 pub mod misc;
 pub mod schema_evolution;
 pub mod ser;

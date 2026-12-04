@@ -3005,6 +3005,7 @@ impl MetaDataClient {
                 }
             }
         }
+        before_commit().await?;
         transaction.commit().await.map_err(|error| {
             if error
                 .code()
@@ -3017,9 +3018,10 @@ impl MetaDataClient {
             }) {
                 LakeSoulMetaDataError::PostgresError(error)
             } else {
-                LakeSoulMetaDataError::InsertCommitOutcomeUnknown(error)
+                LakeSoulMetaDataError::InsertCommitOutcomeUnknown(Box::new(error))
             }
         })?;
+        after_commit().await?;
         Ok(())
     }
 
@@ -3203,6 +3205,7 @@ impl MetaDataClient {
                 .await?;
             commit_ids.push(commit_id.to_string());
         }
+        before_commit().await?;
         transaction.commit().await.map_err(|error| {
             // Constraint/transaction-rollback errors prove the commit aborted.
             // Other server errors can arrive after local durability (for example
@@ -3212,9 +3215,10 @@ impl MetaDataClient {
             }) {
                 LakeSoulMetaDataError::PostgresError(error)
             } else {
-                LakeSoulMetaDataError::InsertCommitOutcomeUnknown(error)
+                LakeSoulMetaDataError::InsertCommitOutcomeUnknown(Box::new(error))
             }
         })?;
+        after_commit().await?;
         Ok(commit_ids)
     }
 
@@ -3287,7 +3291,9 @@ impl MetaDataClient {
         let mut connection = pool.get(QueryType::RW).await?;
         let transaction = connection.transaction().await?;
         let ids = Self::apply_metadata_changes(&transaction, changes).await?;
+        before_commit().await?;
         transaction.commit().await.map_err(commit_error)?;
+        after_commit().await?;
         Ok(ids)
     }
 
@@ -3854,8 +3860,12 @@ impl MetaDataClient {
                     continue;
                 }
             };
+            before_commit().await?;
             match transaction.commit().await.map_err(commit_error) {
-                Ok(()) => return Ok(commit_ids),
+                Ok(()) => {
+                    after_commit().await?;
+                    return Ok(commit_ids);
+                }
                 Err(error)
                     if is_retryable_conflict(&error) && attempt < MAX_COMMIT_ATTEMPTS =>
                 {
@@ -4096,7 +4106,9 @@ impl MetaDataClient {
                 &paths,
             )
             .await?;
+            before_commit().await?;
             tx.commit().await.map_err(commit_error)?;
+            after_commit().await?;
             return Ok(true);
         }
         Ok(false)
@@ -6353,8 +6365,27 @@ pub(crate) fn commit_error(error: tokio_postgres::Error) -> LakeSoulMetaDataErro
     }) {
         LakeSoulMetaDataError::PostgresError(error)
     } else {
-        LakeSoulMetaDataError::InsertCommitOutcomeUnknown(error)
+        LakeSoulMetaDataError::InsertCommitOutcomeUnknown(Box::new(error))
     }
+}
+
+/// Runs the `metadata-commit-before` injection point, just before a
+/// publication's `COMMIT` is sent. An injected failure is definite: the
+/// caller drops the transaction, which rolls it back.
+pub(crate) async fn before_commit() -> Result<()> {
+    lakesoul_common::injection_point::run("metadata-commit-before", None)
+        .await
+        .map_err(|error| LakeSoulMetaDataError::IoError(error.into()))
+}
+
+/// Runs the `metadata-commit-after` injection point, once a publication's
+/// `COMMIT` succeeded. An injected failure stands for a lost `COMMIT`
+/// reply: the changes are published, but the caller learns the outcome is
+/// unknown, as when the connection drops before the answer arrives.
+pub(crate) async fn after_commit() -> Result<()> {
+    lakesoul_common::injection_point::run("metadata-commit-after", None)
+        .await
+        .map_err(|error| LakeSoulMetaDataError::InsertCommitOutcomeUnknown(Box::new(error)))
 }
 
 pub(crate) async fn lock_table_identity<C: tokio_postgres::GenericClient + Sync>(

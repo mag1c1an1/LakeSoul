@@ -50,6 +50,7 @@ use datafusion::physical_plan::{
     Partitioning, PlanProperties, SendableRecordBatchStream,
 };
 use futures::StreamExt;
+use lakesoul_common::injection_point;
 use lakesoul_common::misc::SecretMap;
 use lakesoul_common::ser::arrow_java::schema_from_table_info_metadata;
 use lakesoul_io::execution_trace::instrument_record_batch_stream;
@@ -863,6 +864,7 @@ impl LakeSoulWriteExec {
         let task_partitioning = self.task_partitioning;
         let primary_keys = self.primary_keys.clone();
         let bucket_count = self.bucket_count;
+        let target = format!("{}.{}", table_info.table_namespace, table_info.table_name);
         async move {
             let result: Result<Vec<WriteFileReport>> = async {
                 let input = if task_partitioning {
@@ -930,6 +932,15 @@ impl LakeSoulWriteExec {
                         }
                     }
                 }
+                // Every file is written and closed but not reported yet. A
+                // task that fails here removes its files below; one that
+                // panics leaves them to the coordinator's sweep by statement
+                // id (remote) or to GC (local).
+                injection_point::run("write-task-report", Some(&target))
+                    .await
+                    .map_err(|error| {
+                        rootcause::report!(DataFusionError::External(Box::new(error)))
+                    })?;
                 Ok(reports)
             }
             .await;
@@ -1072,6 +1083,18 @@ impl LakeSoulWriteExec {
 
             // TODO: apply rolling strategy
             for (partition_desc, writer) in writers.by_ref() {
+                // Stands for the object store failing the file's upload; the
+                // writer is aborted like one whose flush failed.
+                let target =
+                    format!("{}.{}", table_info.table_namespace, table_info.table_name);
+                if let Err(error) =
+                    injection_point::run("write-file-flush", Some(&target)).await
+                {
+                    let _ = writer.abort_and_close().await;
+                    return Err(
+                        rootcause::report!(DataFusionError::External(Box::new(error))).into(),
+                    );
+                }
                 let outputs = writer.flush_and_close().await?;
                 for output in outputs {
                     metrics::counter!(WRITE_FILES_TOTAL, "format" => physical_format.extension())
@@ -1587,6 +1610,13 @@ async fn commit_reports(
         {
             failure.get_or_insert(error);
         }
+    }
+    // Every report arrived. A failure here takes the path of a failed report
+    // stream, including the sweep for a remote write's unreported files.
+    if failure.is_none()
+        && let Err(error) = injection_point::run("commit-reports", Some(&table_name)).await
+    {
+        failure = Some(DataFusionError::External(Box::new(error)));
     }
     if remote_write_id.is_some() {
         attempted_files.lock().await.extend(

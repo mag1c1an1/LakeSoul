@@ -3901,7 +3901,7 @@ fn commit_failures_map_to_postgres_sqlstates() {
     assert_eq!(
         code(
             lakesoul_metadata::LakeSoulMetaDataError::InsertCommitOutcomeUnknown(
-                connection_error()
+                Box::new(connection_error())
             )
         ),
         "40003"
@@ -3910,7 +3910,7 @@ fn commit_failures_map_to_postgres_sqlstates() {
     // metadata error it wraps.
     match crate::transaction::commit_error(
         lakesoul_metadata::LakeSoulMetaDataError::InsertCommitOutcomeUnknown(
-            connection_error(),
+            Box::new(connection_error()),
         ),
     ) {
         pgwire::error::PgWireError::UserError(info) => assert!(
@@ -4246,7 +4246,7 @@ fn report_wrapped_write_errors_keep_conflict_and_unknown_outcome_distinct() {
         .parse::<tokio_postgres::Config>()
         .expect_err("an invalid port is a client-side error");
     let unknown = report!(LakeSoulMetaDataError::InsertCommitOutcomeUnknown(
-        connection_error
+        Box::new(connection_error)
     ))
     .context("publishing file references")
     .into_boxed_error();
